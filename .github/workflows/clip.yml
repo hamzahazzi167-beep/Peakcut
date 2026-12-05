@@ -1,151 +1,373 @@
-name: clip
+
+name: PeakCut Auto Clipper
 
 on:
   workflow_dispatch:
     inputs:
-      mode:
-        description: analyze or clip
-        required: true
-        default: analyze
       youtube_url:
+        description: "YouTube video URL (must be authorized for reuse)"
         required: true
-      clip_seconds:
-        required: false
-        default: '60'
-      moments:
-        description: JSON list of {start,end,title}
-        required: false
-        default: '[]'
+        type: string
       callback_url:
+        description: "n8n callback webhook URL"
         required: true
+        type: string
+      clip_seconds:
+        description: "Clip duration in seconds"
+        required: false
+        default: "45"
+        type: string
 
 permissions:
   contents: write
 
+concurrency:
+  group: peakcut-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  run:
+  render:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      YOUTUBE_URL: ${{ inputs.youtube_url }}
+      CALLBACK_URL: ${{ inputs.callback_url }}
+      CLIP_SECONDS: ${{ inputs.clip_seconds }}
+      GEMINI_MODEL: gemini-2.5-flash
+
     steps:
-      - uses: actions/setup-node@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          node-version: 22
+          python-version: "3.11"
 
-      - name: Install tools
+      - name: Install dependencies
         run: |
-          sudo apt-get update -y
-          sudo apt-get install -y ffmpeg jq
-          python3 -m pip install -U "yt-dlp[default]"
+          python -m pip install --upgrade pip
+          pip install yt-dlp requests webvtt-py
 
-      - name: Write cookies
-        env:
-          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+      - name: Validate configuration
         run: |
-          printf '%s' "$YT_COOKIES" > cookies.txt
+          test -n "$GEMINI_API_KEY" || {
+            echo "GEMINI_API_KEY GitHub Secret missing"
+            exit 1
+          }
+          test -n "$YOUTUBE_URL" || exit 1
+          test -n "$CALLBACK_URL" || exit 1
 
-      - name: Get transcript
-        if: ${{ inputs.mode == 'analyze' }}
-        env:
-          URL: ${{ inputs.youtube_url }}
+      - name: Download video and subtitles
         run: |
-          DUR=$(yt-dlp --cookies cookies.txt --js-runtimes node --skip-download --print duration "$URL" | head -n1 || echo 0)
-          echo "DUR=${DUR:-0}" >> "$GITHUB_ENV"
-          yt-dlp --cookies cookies.txt --js-runtimes node --skip-download \
-            --write-subs --write-auto-subs --sub-langs "en.*,en,hi.*,ur.*" --sub-format vtt \
-            -o "subs" "$URL" || true
-          touch transcript.txt
-          python3 - <<'PY'
-          import glob, re
-          files = sorted(glob.glob('subs*.vtt'))
-          buckets = {}
-          order = []
-          last = ''
-          def ts(t):
-              p = t.replace(',', '.').split(':')
-              if len(p) == 2:
-                  p = ['0'] + p
-              return int(p[0]) * 3600 + int(p[1]) * 60 + int(float(p[2]))
-          if files:
-              cur = 0
-              for line in open(files[0], encoding='utf-8', errors='ignore'):
-                  line = line.strip()
-                  if '-->' in line:
-                      cur = ts(line.split('-->')[0].strip().split(' ')[0])
+          mkdir -p output
+          yt-dlp \
+            --no-playlist \
+            --write-auto-subs \
+            --write-subs \
+            --sub-langs "en,en-US,en-GB" \
+            --sub-format vtt \
+            --skip-download \
+            -o "output/source.%(ext)s" \
+            "$YOUTUBE_URL" || true
+
+          yt-dlp \
+            --no-playlist \
+            -f "bv*+ba/b" \
+            --merge-output-format mp4 \
+            -o "output/source.%(ext)s" \
+            "$YOUTUBE_URL"
+
+          find output -maxdepth 1 -type f -printf '%f\n'
+
+      - name: Detect moments and render clips
+        run: |
+          cat > peakcut.py <<'PY'
+          import os
+          import re
+          import json
+          import glob
+          import subprocess
+          import requests
+          import webvtt
+
+          OUT = "output"
+          API_KEY = os.environ["GEMINI_API_KEY"]
+          MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+          CLIP_SECONDS = int(os.environ.get("CLIP_SECONDS", "45"))
+
+          def run(cmd):
+              subprocess.run(cmd, check=True)
+
+          videos = glob.glob(OUT + "/source.mp4")
+          if not videos:
+              videos = [
+                  f for f in glob.glob(OUT + "/source.*")
+                  if f.lower().endswith((".mkv", ".webm", ".mov", ".mp4"))
+              ]
+          if not videos:
+              raise RuntimeError("Downloaded video not found")
+
+          video = videos[0]
+
+          subtitles = glob.glob(OUT + "/*.vtt")
+          if not subtitles:
+              raise RuntimeError(
+                  "No English subtitles found. This workflow currently "
+                  "requires subtitles or captions for AI moment detection."
+              )
+
+          captions = []
+          for filename in subtitles:
+              try:
+                  for cue in webvtt.read(filename):
+                      text = re.sub(r"<[^>]+>", "", cue.text)
+                      text = re.sub(r"\s+", " ", text).strip()
+                      if text:
+                          def seconds(t):
+                              h, m, s = t.split(":")
+                              return int(h)*3600 + int(m)*60 + float(s)
+                          captions.append({
+                              "start": seconds(cue.start),
+                              "end": seconds(cue.end),
+                              "text": text
+                          })
+                  if captions:
+                      break
+              except Exception:
+                  continue
+
+          if not captions:
+              raise RuntimeError("Subtitle file could not be parsed")
+
+          transcript = "\n".join(
+              f'{c["start"]:.1f}-{c["end"]:.1f}: {c["text"]}'
+              for c in captions
+          )[:45000]
+
+          probe = subprocess.check_output([
+              "ffprobe", "-v", "error",
+              "-show_entries", "format=duration",
+              "-of", "default=noprint_wrappers=1:nokey=1",
+              video
+          ], text=True)
+          duration = float(probe.strip())
+
+          prompt = f"""
+          You are an expert short-form video editor.
+          Analyze this transcript and identify up to five compelling,
+          self-contained short video moments.
+
+          Requirements:
+          - Each moment should be approximately {CLIP_SECONDS} seconds.
+          - Choose strong hooks, surprising facts, emotional moments,
+            useful insights, or engaging stories.
+          - Avoid introductions, advertisements, dead air and incomplete sentences.
+          - Do not invent content.
+          - Keep all timestamps within the original video duration.
+          - Choose non-overlapping moments.
+
+          Video duration: {duration} seconds.
+
+          Return ONLY valid JSON in this exact structure:
+          {{
+            "clips": [
+              {{
+                "start": 10.0,
+                "end": 55.0,
+                "title": "Short engaging title",
+                "reason": "Why viewers may watch"
+              }}
+            ]
+          }}
+
+          TRANSCRIPT:
+          {transcript}
+          """
+
+          endpoint = (
+              f"https://generativelanguage.googleapis.com/v1beta/models/"
+              f"{MODEL}:generateContent?key={API_KEY}"
+          )
+
+          response = requests.post(
+              endpoint,
+              json={
+                  "contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"temperature": 0.2}
+              },
+              timeout=120
+          )
+          response.raise_for_status()
+          result = response.json()
+
+          answer = result["candidates"][0]["content"]["parts"][0]["text"]
+          answer = re.sub(r"^```(?:json)?\s*|\s*```$", "", answer.strip())
+
+          data = json.loads(answer)
+          candidates = data.get("clips", [])
+
+          valid = []
+          for item in candidates:
+              try:
+                  start = max(0, float(item["start"]))
+                  end = min(duration, float(item["end"]))
+                  if end - start < CLIP_SECONDS * 0.65:
                       continue
-                  line = re.sub(r'<[^>]+>', '', line).strip()
-                  if not line or line.startswith(('WEBVTT', 'Kind:', 'Language:', 'NOTE')) or line.isdigit():
+                  end = min(end, start + CLIP_SECONDS)
+                  if end - start < CLIP_SECONDS * 0.65:
                       continue
-                  if line == last:
-                      continue
-                  last = line
-                  k = cur // 10 * 10
-                  if k not in buckets:
-                      buckets[k] = []
-                      order.append(k)
-                  buckets[k].append(line)
-          out = '\n'.join('[%d] %s' % (k, ' '.join(buckets[k])) for k in order)
-          open('transcript.txt', 'w', encoding='utf-8').write(out[:90000])
+                  valid.append({
+                      "start": start,
+                      "end": end,
+                      "title": str(item.get("title", "PeakCut Clip"))[:90],
+                      "reason": str(item.get("reason", ""))[:200]
+                  })
+              except (KeyError, TypeError, ValueError):
+                  continue
+
+          valid.sort(key=lambda x: x["start"])
+          selected = []
+          for item in valid:
+              if all(
+                  item["start"] >= old["end"] or
+                  item["end"] <= old["start"]
+                  for old in selected
+              ):
+                  selected.append(item)
+              if len(selected) == 5:
+                  break
+
+          if not selected:
+              raise RuntimeError("Gemini did not return valid clip moments")
+
+          def srt_time(seconds):
+              ms = int(seconds * 1000)
+              h = ms // 3600000
+              m = (ms % 3600000) // 60000
+              s = (ms % 60000) // 1000
+              ms = ms % 1000
+              return f"{h:02}:{m:02}:{s:02},{ms:03}"
+
+          for index, item in enumerate(selected, 1):
+              start = item["start"]
+              end = item["end"]
+              length = end - start
+
+              srt_path = f"{OUT}/clip_{index:02}.srt"
+              with open(srt_path, "w", encoding="utf-8") as f:
+                  number = 1
+                  for cue in captions:
+                      a = max(cue["start"], start)
+                      b = min(cue["end"], end)
+                      if b <= a:
+                          continue
+                      f.write(
+                          f"{number}\n"
+                          f"{srt_time(a-start)} --> {srt_time(b-start)}\n"
+                          f"{cue['text']}\n\n"
+                      )
+                      number += 1
+
+              title = re.sub(
+                  r"[^a-zA-Z0-9_-]+", "_", item["title"]
+              ).strip("_")[:45] or "clip"
+
+              output = f"{OUT}/clip_{index:02}_{title}.mp4"
+              subtitle_filter = (
+                  f"subtitles={srt_path}:"
+                  "force_style='FontName=Arial,"
+                  "FontSize=18,PrimaryColour=&H00FFFFFF,"
+                  "OutlineColour=&H00000000,Outline=2,"
+                  "Alignment=2,MarginV=100'"
+              )
+
+              video_filter = (
+                  "[0:v]split=2[bg][fg];"
+                  "[bg]scale=1080:1920:force_original_aspect_ratio=increase,"
+                  "crop=1080:1920,boxblur=20:10[background];"
+                  "[fg]scale=1080:1920:force_original_aspect_ratio=decrease,"
+                  "[background][fg]overlay=(W-w)/2:(H-h)/2,"
+                  + subtitle_filter + "[v]"
+              )
+
+              run([
+                  "ffmpeg", "-y",
+                  "-ss", str(start),
+                  "-i", video,
+                  "-t", str(length),
+                  "-filter_complex", video_filter,
+                  "-map", "[v]",
+                  "-map", "0:a?",
+                  "-c:v", "libx264",
+                  "-preset", "veryfast",
+                  "-crf", "21",
+                  "-pix_fmt", "yuv420p",
+                  "-c:a", "aac",
+                  "-b:a", "192k",
+                  "-af", "loudnorm",
+                  "-movflags", "+faststart",
+                  output
+              ])
+
+              item["file"] = output
+              print(f"Rendered: {output}")
+
+          with open(OUT + "/clips.json", "w", encoding="utf-8") as f:
+              json.dump({
+                  "source": os.environ["YOUTUBE_URL"],
+                  "clips": selected
+              }, f, indent=2)
+
+          print(f"Successfully rendered {len(selected)} clips")
           PY
 
-      - name: Send transcript to n8n
-        if: ${{ inputs.mode == 'analyze' }}
-        env:
-          CALLBACK: ${{ inputs.callback_url }}
-        run: |
-          jq -n --argjson d "${DUR:-0}" --rawfile t transcript.txt '{stage:"analyzed",duration:$d,transcript:$t}' > payload.json
-          curl -sS -X POST -H 'Content-Type: application/json' --data-binary @payload.json "$CALLBACK"
+          python peakcut.py
 
-      - name: Download video
-        if: ${{ inputs.mode == 'clip' }}
-        env:
-          URL: ${{ inputs.youtube_url }}
-        run: |
-          yt-dlp --cookies cookies.txt --js-runtimes node \
-            -f "bv*[height<=1080]+ba/b[height<=1080]/b" \
-            --merge-output-format mp4 -o source.mp4 "$URL"
+      - name: Upload clips as GitHub Release
+        id: release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: peakcut-${{ github.run_id }}
+          name: PeakCut Clips - Run ${{ github.run_number }}
+          files: |
+            output/*.mp4
+            output/clips.json
+          fail_on_unmatched_files: true
+          generate_release_notes: false
 
-      - name: Cut clips (full frame on blurred background)
-        if: ${{ inputs.mode == 'clip' }}
+      - name: Notify n8n
+        if: always()
         env:
-          MOMENTS: ${{ inputs.moments }}
+          RELEASE_URL: ${{ steps.release.outputs.url }}
+          JOB_STATUS: ${{ job.status }}
         run: |
-          mkdir -p clips
-          COUNT=$(echo "$MOMENTS" | jq length)
-          [ "$COUNT" -gt 0 ] || { echo "no moments"; exit 1; }
-          for i in $(seq 0 $((COUNT-1))); do
-            S=$(echo "$MOMENTS" | jq -r ".[$i].start")
-            E=$(echo "$MOMENTS" | jq -r ".[$i].end")
-            T=$((E-S))
-            N=$((i+1))
-            ffmpeg -y -ss "$S" -i source.mp4 -t "$T" \
-              -filter_complex "[0:v]split=2[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]" \
-              -map "[v]" -map "0:a?" -c:v libx264 -preset veryfast -crf 23 -c:a aac -movflags +faststart \
-              "clips/clip_$N.mp4"
-          done
+          python - <<'PY'
+          import os, json, requests, glob
 
-      - name: Create release
-        if: ${{ inputs.mode == 'clip' }}
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG="clips-${{ github.run_id }}"
-          gh release create "$TAG" clips/*.mp4 --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "$TAG" --notes "clips"
-          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          url = os.environ["CALLBACK_URL"]
+          payload = {
+              "project": "PeakCut",
+              "status": os.environ.get("JOB_STATUS"),
+              "release_url": os.environ.get("RELEASE_URL", ""),
+              "clips": glob.glob("output/*.mp4"),
+              "run_id": os.environ.get("GITHUB_RUN_ID"),
+              "repository": os.environ.get("GITHUB_REPOSITORY")
+          }
 
-      - name: Send clips to n8n
-        if: ${{ inputs.mode == 'clip' }}
-        env:
-          CALLBACK: ${{ inputs.callback_url }}
-        run: |
-          BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
-          CLIPS=$(ls clips | sort -V | jq -R --arg b "$BASE" '{name: ., url: ($b + "/" + .)}' | jq -s '.')
-          jq -n --argjson c "$CLIPS" '{clips:$c}' > payload.json
-          curl -sS -X POST -H 'Content-Type: application/json' --data-binary @payload.json "$CALLBACK"
-
-      - name: Report failure
-        if: failure()
-        env:
-          CALLBACK: ${{ inputs.callback_url }}
-        run: |
-          curl -sS -X POST -H 'Content-Type: application/json' \
-            -d '{"error":"GitHub job failed, check the Actions run log"}' "$CALLBACK"
+          try:
+              r = requests.post(url, json=payload, timeout=30)
+              print("n8n callback HTTP:", r.status_code)
+              r.raise_for_status()
+          except Exception as e:
+              print("n8n callback failed:", str(e))
+              raise
+          PY
+          
