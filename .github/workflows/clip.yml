@@ -1,58 +1,151 @@
 name: clip
+
 on:
   workflow_dispatch:
     inputs:
-      youtube_url: { required: true }
-      clip_seconds: { default: "45" }
-      callback_url: { required: true }
+      mode:
+        description: analyze or clip
+        required: true
+        default: analyze
+      youtube_url:
+        required: true
+      clip_seconds:
+        required: false
+        default: '60'
+      moments:
+        description: JSON list of {start,end,title}
+        required: false
+        default: '[]'
+      callback_url:
+        required: true
+
 permissions:
   contents: write
+
 jobs:
-  clip:
+  run:
     runs-on: ubuntu-latest
-    env:
-      YT_URL: ${{ inputs.youtube_url }}
-      CLIP_SECONDS: ${{ inputs.clip_seconds }}
-      CALLBACK_URL: ${{ inputs.callback_url }}
-      COOKIES: ${{ secrets.YT_COOKIES }}
-      GH_TOKEN: ${{ github.token }}
+    timeout-minutes: 60
     steps:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+
       - name: Install tools
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg jq
-          pip install -U "yt-dlp[default]"
+          sudo apt-get update -y
+          sudo apt-get install -y ffmpeg jq
+          python3 -m pip install -U "yt-dlp[default]"
+
+      - name: Write cookies
+        env:
+          YT_COOKIES: ${{ secrets.YT_COOKIES }}
+        run: |
+          printf '%s' "$YT_COOKIES" > cookies.txt
+
+      - name: Get transcript
+        if: ${{ inputs.mode == 'analyze' }}
+        env:
+          URL: ${{ inputs.youtube_url }}
+        run: |
+          DUR=$(yt-dlp --cookies cookies.txt --js-runtimes node --skip-download --print duration "$URL" | head -n1 || echo 0)
+          echo "DUR=${DUR:-0}" >> "$GITHUB_ENV"
+          yt-dlp --cookies cookies.txt --js-runtimes node --skip-download \
+            --write-subs --write-auto-subs --sub-langs "en.*,en,hi.*,ur.*" --sub-format vtt \
+            -o "subs" "$URL" || true
+          touch transcript.txt
+          python3 - <<'PY'
+          import glob, re
+          files = sorted(glob.glob('subs*.vtt'))
+          buckets = {}
+          order = []
+          last = ''
+          def ts(t):
+              p = t.replace(',', '.').split(':')
+              if len(p) == 2:
+                  p = ['0'] + p
+              return int(p[0]) * 3600 + int(p[1]) * 60 + int(float(p[2]))
+          if files:
+              cur = 0
+              for line in open(files[0], encoding='utf-8', errors='ignore'):
+                  line = line.strip()
+                  if '-->' in line:
+                      cur = ts(line.split('-->')[0].strip().split(' ')[0])
+                      continue
+                  line = re.sub(r'<[^>]+>', '', line).strip()
+                  if not line or line.startswith(('WEBVTT', 'Kind:', 'Language:', 'NOTE')) or line.isdigit():
+                      continue
+                  if line == last:
+                      continue
+                  last = line
+                  k = cur // 10 * 10
+                  if k not in buckets:
+                      buckets[k] = []
+                      order.append(k)
+                  buckets[k].append(line)
+          out = '\n'.join('[%d] %s' % (k, ' '.join(buckets[k])) for k in order)
+          open('transcript.txt', 'w', encoding='utf-8').write(out[:90000])
+          PY
+
+      - name: Send transcript to n8n
+        if: ${{ inputs.mode == 'analyze' }}
+        env:
+          CALLBACK: ${{ inputs.callback_url }}
+        run: |
+          jq -n --argjson d "${DUR:-0}" --rawfile t transcript.txt '{stage:"analyzed",duration:$d,transcript:$t}' > payload.json
+          curl -sS -X POST -H 'Content-Type: application/json' --data-binary @payload.json "$CALLBACK"
+
       - name: Download video
+        if: ${{ inputs.mode == 'clip' }}
+        env:
+          URL: ${{ inputs.youtube_url }}
         run: |
-          if [ -n "$COOKIES" ]; then echo "$COOKIES" > cookies.txt; C="--cookies cookies.txt"; fi
-          yt-dlp $C --js-runtimes node --no-playlist \
-            -f "bv*[height<=1080]+ba/b" --merge-output-format mp4 \
-            -o "src.%(ext)s" "$YT_URL"
-          ls -la
-          SRC=$(ls src.* 2>/dev/null | grep -Ei '\.(mp4|mkv|webm|mov)$' | head -1)
-          if [ -z "$SRC" ]; then echo "No video file was downloaded"; exit 1; fi
-          echo "SRC=$SRC" >> "$GITHUB_ENV"
-      - name: Cut 5 clips
+          yt-dlp --cookies cookies.txt --js-runtimes node \
+            -f "bv*[height<=1080]+ba/b[height<=1080]/b" \
+            --merge-output-format mp4 -o source.mp4 "$URL"
+
+      - name: Cut clips (full frame on blurred background)
+        if: ${{ inputs.mode == 'clip' }}
+        env:
+          MOMENTS: ${{ inputs.moments }}
         run: |
-          mkdir clips
-          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC" | cut -d. -f1)
-          L=$CLIP_SECONDS
-          for i in 1 2 3 4 5; do
-            S=$(( (DUR - L) * (i-1) / 4 )); [ $S -lt 0 ] && S=0
-            ffmpeg -y -ss $S -i "$SRC" -t $L -vf "crop=ih*9/16:ih,scale=1080:1920" \
-              -c:v libx264 -preset veryfast -crf 23 -c:a aac -movflags +faststart clips/clip_$i.mp4
+          mkdir -p clips
+          COUNT=$(echo "$MOMENTS" | jq length)
+          [ "$COUNT" -gt 0 ] || { echo "no moments"; exit 1; }
+          for i in $(seq 0 $((COUNT-1))); do
+            S=$(echo "$MOMENTS" | jq -r ".[$i].start")
+            E=$(echo "$MOMENTS" | jq -r ".[$i].end")
+            T=$((E-S))
+            N=$((i+1))
+            ffmpeg -y -ss "$S" -i source.mp4 -t "$T" \
+              -filter_complex "[0:v]split=2[a][b];[a]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,boxblur=25:5[bg];[b]scale=1080:-2[fg];[bg][fg]overlay=(W-w)/2:(H-h)/2,format=yuv420p[v]" \
+              -map "[v]" -map "0:a?" -c:v libx264 -preset veryfast -crf 23 -c:a aac -movflags +faststart \
+              "clips/clip_$N.mp4"
           done
-      - name: Release and callback
+
+      - name: Create release
+        if: ${{ inputs.mode == 'clip' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           TAG="clips-${{ github.run_id }}"
-          gh release create "$TAG" clips/*.mp4 --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "$TAG" --notes "auto"
-          BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
-          JSON=$(jq -n --arg b "$BASE" '{clips:[range(1;6)|{name:"clip_\(.).mp4",url:"\($b)/clip_\(.).mp4"}]}')
-          curl -sS -X POST -H "Content-Type: application/json" -d "$JSON" "$CALLBACK_URL"
-      - name: Report failure to n8n
-        if: failure()
+          gh release create "$TAG" clips/*.mp4 --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "$TAG" --notes "clips"
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+
+      - name: Send clips to n8n
+        if: ${{ inputs.mode == 'clip' }}
+        env:
+          CALLBACK: ${{ inputs.callback_url }}
         run: |
-          curl -sS -X POST -H "Content-Type: application/json" \
-            -d '{"error":"GitHub job failed. Check the Actions run logs."}' "$CALLBACK_URL"
+          BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          CLIPS=$(ls clips | sort -V | jq -R --arg b "$BASE" '{name: ., url: ($b + "/" + .)}' | jq -s '.')
+          jq -n --argjson c "$CLIPS" '{clips:$c}' > payload.json
+          curl -sS -X POST -H 'Content-Type: application/json' --data-binary @payload.json "$CALLBACK"
+
+      - name: Report failure
+        if: failure()
+        env:
+          CALLBACK: ${{ inputs.callback_url }}
+        run: |
+          curl -sS -X POST -H 'Content-Type: application/json' \
+            -d '{"error":"GitHub job failed, check the Actions run log"}' "$CALLBACK"
