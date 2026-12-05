@@ -24,23 +24,16 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg jq
           pip install -U "yt-dlp[default]"
-      - name: Diagnose YouTube formats
-        continue-on-error: true
-        run: |
-          if [ -n "$COOKIES" ]; then echo "$COOKIES" > cookies.txt; C="--cookies cookies.txt"; fi
-          yt-dlp $C --js-runtimes node --list-formats "$YT_URL" 2>&1 | head -60
       - name: Download video
         run: |
           if [ -n "$COOKIES" ]; then echo "$COOKIES" > cookies.txt; C="--cookies cookies.txt"; fi
           yt-dlp $C --js-runtimes node --no-playlist \
             -f "bv*[height<=1080]+ba/b" --merge-output-format mp4 \
             -o "src.%(ext)s" "$YT_URL"
-          echo "--- files after download ---"
           ls -la
           SRC=$(ls src.* 2>/dev/null | grep -Ei '\.(mp4|mkv|webm|mov)$' | head -1)
           if [ -z "$SRC" ]; then echo "No video file was downloaded"; exit 1; fi
           echo "SRC=$SRC" >> "$GITHUB_ENV"
-          ffprobe -v error -show_entries format=duration -of csv=p=0 "$SRC"
       - name: Cut 5 clips
         run: |
           mkdir clips
@@ -54,7 +47,7 @@ jobs:
       - name: Release and callback
         run: |
           TAG="clips-${{ github.run_id }}"
-          gh release create "$TAG" clips/*.mp4 --title "$TAG" --notes "auto"
+          gh release create "$TAG" clips/*.mp4 --repo "${{ github.repository }}" --target "${{ github.sha }}" --title "$TAG" --notes "auto"
           BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
           JSON=$(jq -n --arg b "$BASE" '{clips:[range(1;6)|{name:"clip_\(.).mp4",url:"\($b)/clip_\(.).mp4"}]}')
           curl -sS -X POST -H "Content-Type: application/json" -d "$JSON" "$CALLBACK_URL"
