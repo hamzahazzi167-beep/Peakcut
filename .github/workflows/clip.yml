@@ -27,8 +27,8 @@ jobs:
       - name: Download video
         run: |
           if [ -n "$COOKIES" ]; then echo "$COOKIES" > cookies.txt; C="--cookies cookies.txt"; fi
-          yt-dlp $C --js-runtimes node \
-            -f "bv*[height<=1080]+ba/b" --merge-output-format mp4 -o src.mp4 "$YT_URL"
+          yt-dlp -v $C --js-runtimes node --list-formats "$YT_URL" 2>&1 | head -80
+
       - name: Cut 5 clips
         run: |
           mkdir clips
