@@ -1,0 +1,44 @@
+name: clip
+on:
+  workflow_dispatch:
+    inputs:
+      youtube_url: { required: true }
+      clip_seconds: { default: "45" }
+      callback_url: { required: true }
+permissions:
+  contents: write
+jobs:
+  clip:
+    runs-on: ubuntu-latest
+    env:
+      YT_URL: ${{ inputs.youtube_url }}
+      CLIP_SECONDS: ${{ inputs.clip_seconds }}
+      CALLBACK_URL: ${{ inputs.callback_url }}
+      COOKIES: ${{ secrets.YT_COOKIES }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg jq
+          pip install -U "yt-dlp[default]"
+      - name: Download video
+        run: |
+          if [ -n "$COOKIES" ]; then echo "$COOKIES" > cookies.txt; C="--cookies cookies.txt"; fi
+          yt-dlp $C -f "bv*[height<=1080]+ba/b" --merge-output-format mp4 -o src.mp4 "$YT_URL"
+      - name: Cut 5 clips
+        run: |
+          mkdir clips
+          DUR=$(ffprobe -v error -show_entries format=duration -of csv=p=0 src.mp4 | cut -d. -f1)
+          L=$CLIP_SECONDS
+          for i in 1 2 3 4 5; do
+            S=$(( (DUR - L) * (i-1) / 4 )); [ $S -lt 0 ] && S=0
+            ffmpeg -y -ss $S -i src.mp4 -t $L -vf "crop=ih*9/16:ih,scale=1080:1920" \
+              -c:v libx264 -preset veryfast -crf 23 -c:a aac -movflags +faststart clips/clip_$i.mp4
+          done
+      - name: Release and callback
+        run: |
+          TAG="clips-${{ github.run_id }}"
+          gh release create "$TAG" clips/*.mp4 --title "$TAG" --notes "auto"
+          BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          JSON=$(jq -n --arg b "$BASE" '{clips:[range(1;6)|{name:"clip_\(.).mp4",url:"\($b)/clip_\(.).mp4"}]}')
+          curl -sS -X POST -H "Content-Type: application/json" -d "$JSON" "$CALLBACK_URL"
+          
