@@ -17,13 +17,18 @@ jobs:
       COOKIES: ${{ secrets.YT_COOKIES }}
       GH_TOKEN: ${{ github.token }}
     steps:
-      - run: |
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Install tools
+        run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg jq
           pip install -U "yt-dlp[default]"
       - name: Download video
         run: |
           if [ -n "$COOKIES" ]; then echo "$COOKIES" > cookies.txt; C="--cookies cookies.txt"; fi
-          yt-dlp $C -f "bv*[height<=1080]+ba/b" --merge-output-format mp4 -o src.mp4 "$YT_URL"
+          yt-dlp $C --js-runtimes node --remote-components ejs:github \
+            -f "bv*[height<=1080]+ba/b" --merge-output-format mp4 -o src.mp4 "$YT_URL"
       - name: Cut 5 clips
         run: |
           mkdir clips
@@ -41,4 +46,8 @@ jobs:
           BASE="https://github.com/${{ github.repository }}/releases/download/$TAG"
           JSON=$(jq -n --arg b "$BASE" '{clips:[range(1;6)|{name:"clip_\(.).mp4",url:"\($b)/clip_\(.).mp4"}]}')
           curl -sS -X POST -H "Content-Type: application/json" -d "$JSON" "$CALLBACK_URL"
-          
+      - name: Report failure to n8n
+        if: failure()
+        run: |
+          curl -sS -X POST -H "Content-Type: application/json" \
+            -d '{"error":"GitHub job failed. Check the Actions run logs."}' "$CALLBACK_URL"
