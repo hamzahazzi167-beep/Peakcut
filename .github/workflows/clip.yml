@@ -11,7 +11,7 @@ on:
         required: true
       clip_seconds:
         required: false
-        default: '45'
+        default: '75'
       moments:
         description: JSON list of {start,end,title}
         required: false
